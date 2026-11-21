@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: garmin-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: GARMIN_API_KEY
+        sync: false
+      - key: MCP_SECRET
+        sync: false

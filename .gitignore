@@ -1,0 +1,4 @@
+MCP_SECRET.txt
+__pycache__/
+*.pyc
+.env
