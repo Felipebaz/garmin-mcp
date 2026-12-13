@@ -3,6 +3,7 @@
 Env:
   GARMIN_API_KEY                 Personal API key (connect.garmin.com -> Settings -> Personal API Key)
   GARMIN_PERSONAL_API_BASE_URL   optional, default https://personal.connectapi.garmin.com
+  GARMIN_TOKEN_CACHE             optional, file for the bearer token (default: <tmp>/garmin_mcp_token.json)
 
 Dates are YYYY-MM-DD, ranges inclusive. Omitted dates default to today / last 7 days.
 """
@@ -10,6 +11,7 @@ Dates are YYYY-MM-DD, ranges inclusive. Omitted dates default to today / last 7 
 import base64
 import json
 import os
+import tempfile
 import time
 from datetime import date, timedelta
 from typing import Any
@@ -25,6 +27,9 @@ BASE_URL = os.environ.get(
 ).rstrip("/")
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 REFRESH_MARGIN_S = 3600  # renew token when < 1h left
+TOKEN_CACHE = os.environ.get(
+    "GARMIN_TOKEN_CACHE", os.path.join(tempfile.gettempdir(), "garmin_mcp_token.json")
+)
 
 mcp = FastMCP("garmin")
 _http = httpx.Client(base_url=BASE_URL, timeout=30)
@@ -39,29 +44,76 @@ def _jwt_exp(token: str) -> float:
     return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
 
 
+class AuthError(Exception):
+    pass
+
+
+def _token_fresh() -> bool:
+    return bool(_token["value"]) and _token["exp"] - time.time() > REFRESH_MARGIN_S
+
+
+def _load_cached_token() -> None:
+    # Survives process restarts (stdio sessions, container restarts without a wipe).
+    try:
+        with open(TOKEN_CACHE) as f:
+            data = json.load(f)
+        _token.update(value=data["value"], exp=float(data["exp"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _save_cached_token() -> None:
+    try:
+        with open(TOKEN_CACHE, "w") as f:
+            json.dump(_token, f)
+    except OSError:
+        pass
+
+
 def _bearer() -> str:
-    if _token["value"] and _token["exp"] - time.time() > REFRESH_MARGIN_S:
+    if _token_fresh():
+        return _token["value"]
+    _load_cached_token()
+    if _token_fresh():
         return _token["value"]
     key = os.environ.get("GARMIN_API_KEY")
     if not key:
-        raise RuntimeError("GARMIN_API_KEY not set")
-    r = _http.post(TOKEN_PATH, headers={"Authorization": f"ApiKey {key}", "Accept": "*/*"})
-    r.raise_for_status()
+        raise AuthError("GARMIN_API_KEY not set")
+    for attempt in range(3):
+        r = _http.post(TOKEN_PATH, headers={"Authorization": f"ApiKey {key}", "Accept": "*/*"})
+        if r.status_code != 429 or attempt == 2:
+            break
+        try:
+            wait = min(float(r.headers.get("Retry-After", "")), 10.0)
+        except ValueError:
+            wait = 2.0 * (attempt + 1)
+        time.sleep(wait)
+    if r.status_code >= 400:
+        raise AuthError(f"Token request failed: {r.status_code} {r.text[:300]}")
     tok = r.text.strip()  # body is the raw JWT, not JSON
     _token.update(value=tok, exp=_jwt_exp(tok))
+    _save_cached_token()
     return tok
 
 
 def _get(path: str, params: dict | None = None) -> str:
     params = {k: v for k, v in (params or {}).items() if v is not None}
     for attempt in range(2):
+        try:
+            bearer = _bearer()
+        except AuthError as e:
+            return f"Auth error: {e}"
         r = _http.get(
             path,
             params=params,
-            headers={"Authorization": f"Bearer {_bearer()}", "Accept": "application/json"},
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
         )
         if r.status_code == 401 and attempt == 0:
             _token.update(value=None, exp=0.0)  # force new token, retry once
+            try:
+                os.remove(TOKEN_CACHE)
+            except OSError:
+                pass
             continue
         break
     if r.status_code >= 400:
